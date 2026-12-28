@@ -56,3 +56,7 @@ The original MobileNetV2 image recommendation prototype, product metadata databa
 
 - **Model:** Meta's [DINOv2](https://arxiv.org/abs/2304.07193), distributed here through the [Xenova ONNX conversion](https://huggingface.co/Xenova/dinov2-small). Exact revision and hash are in the setup script.
 - **Evaluation images:** S. A. Nene, S. K. Nayar and H. Murase, *Columbia Object Image Library (COIL-20)*, CUCS-005-96, 1996. The preparation script fetches the processed archive from the [official dataset page](https://www.cs.columbia.edu/CAVE/software/softlib/coil-20.php). Consult the source's usage terms for other uses.
+
+## License
+
+ReviewLens code is licensed under the [MIT License](LICENSE). The DINOv2 model and COIL-20 photographs retain their respective upstream terms.
