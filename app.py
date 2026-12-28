@@ -1,152 +1,110 @@
+"""Serve the local comparison desk and persist review decisions in SQLite."""
+import base64
+from contextlib import closing
+from datetime import datetime, timezone
+from io import BytesIO
+import json
 import os
-import pickle
-import numpy as np
 import sqlite3
-from flask import Flask, request, jsonify, render_template
-from PIL import Image
-import torch
-from torchvision.models import mobilenet_v2
-from torchvision import transforms
-from sklearn.metrics.pairwise import cosine_similarity
 
-# Initialize Flask app
-app = Flask(__name__)
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, Response, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps, UnidentifiedImageError
+from pydantic import BaseModel
+from typing import Literal
+from prepare import ROOT, DATA
+from vision import compare, describe, sample
 
-# Check for GPU/Metal backend
-device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-print(f"Using device: {device}")
+app = FastAPI(title="ReviewLens", version="2.0")
+RESULTS = json.loads((ROOT/"research/results.json").read_text())
+CASES = {
+    "roadster": ("Roadster · second angle", 19, 19, 6),
+    "lookalike": ("Similar toy cars", 3, 6, 6),
+    "cup": ("Cup · quarter turn", 18, 18, 18),
+}
 
-# Load MobileNetV2 model
-model = mobilenet_v2(pretrained=True).to(device)
-model.eval()
+def connect():
+    DATA.mkdir(exist_ok=True)
+    db = sqlite3.connect(os.environ.get("REVIEWLENS_DB",str(DATA/"reviews.sqlite3")))
+    db.row_factory=sqlite3.Row
+    db.execute("CREATE TABLE IF NOT EXISTS reviews (id INTEGER PRIMARY KEY, created TEXT, label TEXT, score REAL, hash_score REAL, suggested TEXT, decision TEXT, reference TEXT, photo TEXT)")
+    return db
 
-# Allowed extensions for images
-ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg'}
+@app.middleware("http")
+async def protect_local(request:Request, next_handler):
+    from urllib.parse import urlsplit
+    origin=request.headers.get("origin")
+    if request.method=="POST" and origin and urlsplit(origin).netloc != request.headers.get("host"):
+        return JSONResponse({"detail":"Use the local review desk."},status_code=403)
+    return await next_handler(request)
 
-# Database connection
-def get_db_connection():
-    conn = sqlite3.connect('ecommerce.db')
-    conn.row_factory = sqlite3.Row
-    return conn
+def preview(raw):
+    with Image.open(BytesIO(raw)) as image:
+        clean=ImageOps.exif_transpose(image).convert("RGB")
+        clean.thumbnail((360,360))
+        out=BytesIO()
+        clean.save(out,format="JPEG",quality=83)
+    return "data:image/jpeg;base64,"+base64.b64encode(out.getvalue()).decode()
 
-# Function to extract features using the MobileNetV2 model
-def extract_features(image_path):
-    transform = transforms.Compose([
-        transforms.Resize((224, 224)),
-        transforms.ToTensor(),
-        transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-    ])
-    image = Image.open(image_path).convert("RGB")
-    image = transform(image).unsqueeze(0).to(device)
-    with torch.no_grad():
-        features = model(image).cpu().numpy().flatten()
-    return features
+@app.get("/api/settings")
+def settings():
+    return dict(cases={k:v[0] for k,v in CASES.items()}, results=RESULTS)
 
-# Precompute features (called once)
-if not os.path.exists('features.pkl'):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id FROM products")
-    products = cursor.fetchall()
-    conn.close()
+@app.get("/api/examples/{case}/{side}")
+def example(case:str,side:Literal["reference","photo"]):
+    if case not in CASES:
+        raise HTTPException(404,"Unknown example")
+    _,a,b,view=CASES[case]
+    try:
+        return Response(sample(a,0) if side=="reference" else sample(b,view), media_type="image/png")
+    except FileNotFoundError:
+        raise HTTPException(503,"Run python prepare.py first.")
 
-    features_dict = {}
-    for product in products:
-        image_path = f"static/images/{product['id']}.jpg"
-        features_dict[product['id']] = extract_features(image_path)
+@app.post("/api/compare")
+def assess(reference:UploadFile=File(...),photo:UploadFile=File(...),label:str=Form("Product review",max_length=120)):
+    raws=[f.file.read(8_000_001) for f in (reference,photo)]
+    if any(len(raw)>8_000_000 for raw in raws):
+        raise HTTPException(413,"Each image must be under 8 MB.")
+    try:
+        descriptors=[describe(raw) for raw in raws]
+        score,hash_score=compare(*descriptors)
+        previews=[preview(raw) for raw in raws]
+    except (UnidentifiedImageError,ValueError,Image.DecompressionBombError,OSError) as exc:
+        if not (DATA/"dinov2.onnx").is_file():
+            raise HTTPException(503,"Run python prepare.py first.") from None
+        raise HTTPException(422,"Use valid JPEG, PNG or WebP images under 12 megapixels.") from None
+    suggestion="Likely match" if score>=RESULTS["dinov2"]["threshold"] else "Needs review"
+    with closing(connect()) as db, db:
+        row=db.execute("INSERT INTO reviews(created,label,score,hash_score,suggested,reference,photo) VALUES(?,?,?,?,?,?,?)",
+            (datetime.now(timezone.utc).isoformat(),label.strip() or "Product review",score,hash_score,suggestion,*previews))
+        return dict(db.execute("SELECT * FROM reviews WHERE id=?",(row.lastrowid,)).fetchone())
 
-    with open('features.pkl', 'wb') as f:
-        pickle.dump(features_dict, f)
+@app.get("/api/history")
+def history():
+    with closing(connect()) as db:
+        return [dict(r) for r in db.execute("SELECT id,created,label,score,suggested,decision FROM reviews ORDER BY id DESC LIMIT 100")]
 
-# Load precomputed features
-with open('features.pkl', 'rb') as f:
-    precomputed_features = pickle.load(f)
+@app.get("/api/reviews/{review_id}")
+def review(review_id:int):
+    with closing(connect()) as db:
+        row=db.execute("SELECT * FROM reviews WHERE id=?",(review_id,)).fetchone()
+        if not row:
+            raise HTTPException(404,"Review not found")
+        return dict(row)
 
-# Function to find similar images
-def find_similar_images(uploaded_image_features):
-    similarities = []
-    for product_id, db_features in precomputed_features.items():
-        similarity = cosine_similarity([uploaded_image_features], [db_features])[0][0]
-        if similarity == 1.0:
-            continue
-        similarities.append((product_id, similarity))
-    similarities.sort(key=lambda x: x[1], reverse=True)
-    threshold = 0.8
-    filtered_similarities = [sim for sim in similarities if sim[1] >= threshold]
-    return filtered_similarities[:3]
+class Decision(BaseModel):
+    verdict:Literal["Confirmed match","Different product"]
 
-# Routes
-@app.route('/')
-def home():
-    return render_template('upload.html')
+@app.post("/api/reviews/{review_id}/decision")
+def decide(review_id:int,body:Decision):
+    with closing(connect()) as db, db:
+        if db.execute("UPDATE reviews SET decision=? WHERE id=?",(body.verdict,review_id)).rowcount!=1:
+            raise HTTPException(404,"Review not found")
+    return {"decision":body.verdict}
 
-@app.route('/upload', methods=['POST'])
-def upload_image():
-    if 'file' not in request.files:
-        return jsonify({'error': 'No file uploaded'}), 400
-    
-    file = request.files['file']
-    
-    if not allowed_file(file.filename):
-        return jsonify({'error': 'Invalid file type'}), 400
+@app.get("/paper")
+def paper():
+    return FileResponse(ROOT/"research/reviewlens-study.pdf")
 
-    filepath = os.path.join('temp', file.filename)
-    file.save(filepath)
-
-    uploaded_image_features = extract_features(filepath)
-    os.remove(filepath)
-
-    similar_images = find_similar_images(uploaded_image_features)
-    
-    # Fetch details for all similar images
-    conn = get_db_connection()
-    similar_products_details = []
-    
-    if similar_images:
-        for sim in similar_images:
-            cursor = conn.cursor()
-            cursor.execute("SELECT * FROM products WHERE id = ?", (sim[0],))
-            similar_product_detail = cursor.fetchone()  # Fetch each similar product's details
-            if similar_product_detail:
-                similar_products_details.append(similar_product_detail)  # Add to list of details
-        
-        # Fetch details for the most similar image
-        most_similar_id = similar_images[0][0]  # Get the ID of the most similar product
-        cursor.execute("SELECT * FROM products WHERE id = ?", (most_similar_id,))
-        product = cursor.fetchone()  # Fetch product details for the most similar product
-    else:
-        product = None  # No product found if no similar images
-
-    conn.close()
-
-    # Pass all necessary variables to the template
-    return render_template('results.html', similar_products=similar_products_details, product=product, uploaded_image_id=most_similar_id if most_similar_id else None)
-@app.route('/products', methods=['GET'])
-def view_products():
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM products")
-    products = cursor.fetchall()
-    conn.close()
-    return render_template('view_products.html', products=products)
-
-@app.route('/product/<int:product_id>')
-def product_details(product_id):
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT * FROM products WHERE id = ?", (product_id,))
-    product = cursor.fetchone()
-    conn.close()
-
-    if product:
-        product_image_url = f"images/{product['id']}.jpg"
-        return render_template('product_details.html', product=product, product_image_url=product_image_url)
-    else:
-        return "Product not found", 404
-
-# Helper function to check file extension
-def allowed_file(filename):
-    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
-
-if __name__ == '__main__':
-    app.run(debug=True, port=5002)
+app.mount("/", StaticFiles(directory=ROOT/"web",html=True),name="desk")

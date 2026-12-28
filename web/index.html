@@ -1,0 +1,12 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ReviewLens · Photo verification</title><link rel="stylesheet" href="/style.css"></head><body>
+<header><div class="brand"><b aria-hidden="true">◉</b> ReviewLens</div><nav><button data-tab="desk" aria-current="page">Review desk</button><button data-tab="history">History</button><a href="/paper" target="_blank" rel="noopener">Research ↗</a></nav></header>
+<main><div class="kicker">Product operations <span>/</span> Photo verification</div><section id="desk"><div class="headline"><h1>Review desk</h1><span class="model">● &nbsp; DINOv2 small</span></div>
+<p class="intro">Compare a customer photo with the purchased product. Inspect the evidence before recording a decision.</p>
+<div class="layout"><div class="pairpanel"><div class="panelhead"><h2>Image pair</h2><select aria-label="Example image pair" id="example"></select></div>
+<div class="pair"><article><div class="tilehead"><span>01</span> Catalog reference</div><div class="imagewell"><img id="refimg" alt="Catalog reference product"></div><label class="upload">Choose catalog image<input type="file" id="reference" accept="image/jpeg,image/png,image/webp"></label></article>
+<article><div class="tilehead"><span>02</span> Review photo</div><div class="imagewell"><img id="queryimg" alt="Review photo for verification"></div><label class="upload">Choose review photo<input type="file" id="photo" accept="image/jpeg,image/png,image/webp"></label></article></div>
+<div class="controls"><label>Review label<input id="label" maxlength="120" value="Roadster · second angle"></label><button id="compare" class="primary">Compare photos →</button></div></div>
+<aside><div class="panelhead"><h2>Match evidence</h2></div><div id="evidence" aria-live="polite"></div></aside></div>
+<div id="status" role="status"></div><section class="bench"><div><div class="kicker">Held-out evaluation</div><h2>Cross-view verification</h2><p>COIL-20 · 10 held-out objects · 600 pairs</p></div><div><strong id="recall">—</strong><small>Same-object recall</small></div><div><strong id="false">—</strong><small>False accepts</small></div><a href="/paper" target="_blank" rel="noopener">Read the study ↗</a></section></section>
+<section id="history" hidden><h1>Review history</h1><p class="intro">Open a saved comparison to inspect its images and reviewer decision.</p><div id="list"></div></section>
+</main><script type="module" src="/desk.js"></script></body></html>
